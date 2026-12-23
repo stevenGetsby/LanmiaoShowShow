@@ -1,0 +1,105 @@
+name: 构建 Windows Intel (x64) 安装包
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/build-windows-unsigned.yml'
+      - 'cmd/**'
+      - 'internal/**'
+      - 'frontend/**'
+      - 'packaging/windows/**'
+      - 'api/**'
+      - 'go.mod'
+      - 'go.sum'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-unsigned-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64-installer:
+    name: Windows x64 安装包 (Inno Setup)
+    runs-on: windows-latest
+    env:
+      APP_VERSION: 1.2.0
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 配置 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 配置 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 构建嵌入式前端
+        shell: pwsh
+        run: |
+          npm ci --prefix frontend
+          npm run build --prefix frontend
+
+      - name: 编译 Windows x64 程序
+        shell: pwsh
+        run: |
+          & packaging/windows/build-resources.ps1
+          New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
+          $buildTime = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+          $versionLdflags = "-s -w -X xianyu-go/internal/version.Version=$env:APP_VERSION -X xianyu-go/internal/version.Commit=$env:GITHUB_SHA -X xianyu-go/internal/version.BuildTime=$buildTime"
+          go build -trimpath -ldflags $versionLdflags -o dist/windows/xianyu-server.exe ./cmd/server
+          go build -trimpath -ldflags "-s -w" -o dist/windows/browser-install.exe ./cmd/browser-install
+          go build -trimpath -ldflags "-s -w -X main.version=$env:APP_VERSION" -o dist/windows/ydxianyu-cli.exe ./cmd/ydxianyu-cli
+          go build -trimpath -ldflags "-s -w -H=windowsgui" -o dist/windows/xianyu-tray.exe ./cmd/tray
+
+      - name: 下载 Windows Chromium 运行时
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/windows/playwright-runtime/amd64/playwright-driver | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/windows/playwright-runtime/amd64/playwright-browsers | Out-Null
+          & dist/windows/browser-install.exe `
+            -driver-dir "$PWD/dist/windows/playwright-runtime/amd64/playwright-driver" `
+            -browser-dir "$PWD/dist/windows/playwright-runtime/amd64/playwright-browsers"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Playwright runtime 下载失败' }
+
+      - name: 安装 Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress --yes
+
+      - name: 生成 Windows 安装包 (.exe)
+        shell: pwsh
+        run: |
+          $shortDrive = 'R:'
+          & "$env:SystemRoot\System32\subst.exe" $shortDrive $env:GITHUB_WORKSPACE
+          if ($LASTEXITCODE -ne 0) { throw "无法创建短路径盘符: $shortDrive" }
+          try {
+            Push-Location "$shortDrive\"
+            $compiler = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+            $scriptPath = (Resolve-Path 'packaging/windows/installer.iss').Path
+            $outputDir = (Resolve-Path 'dist/windows').Path
+            & $compiler /Qp "/O$outputDir" $scriptPath
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup 编译失败，错误码: $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+            & "$env:SystemRoot\System32\subst.exe" $shortDrive /D | Out-Null
+          }
+          Get-Item dist/windows/Ydisks-Xianyu-Helper-Setup.exe | Select-Object FullName, Length
+
+      - name: 上传安装包产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanmiaoShowShow-Windows-x64-Setup
+          path: dist/windows/Ydisks-Xianyu-Helper-Setup.exe
+          if-no-files-found: error
+          retention-days: 30
